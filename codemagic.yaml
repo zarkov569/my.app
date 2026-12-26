@@ -12,6 +12,7 @@ workflows:
           BUNDLE_ID="com.zarkov.webview"
           SITE_URL="https://zarkov569.github.io/"
 
+          rm -rf build "${APP_NAME}.ipa"
           mkdir -p build/Payload/${APP_NAME}.app
 
           cat <<EOF > build/Payload/${APP_NAME}.app/Info.plist
@@ -59,4 +60,21 @@ workflows:
               var window: UIWindow?
               func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
                   let win = UIWindow(frame: UIScreen.main.bounds)
-                  win.root
+                  win.rootViewController = ViewController()
+                  win.makeKeyAndVisible()
+                  window = win
+                  return true
+              }
+          }
+
+          UIApplicationMain(CommandLine.argc, CommandLine.unsafeArgv, nil, NSStringFromClass(AppDelegate.self))
+          EOF
+
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          swiftc -sdk "$SDK_PATH" -target arm64-apple-ios15.0 -parse-as-library build/main.swift -o build/Payload/${APP_NAME}.app/${APP_NAME}
+
+          (cd build && zip -qry "../${APP_NAME}.ipa" Payload)
+          ls -lh "${APP_NAME}.ipa"
+    artifacts:
+      - "*.ipa"
+      - "build/*.ipa"
