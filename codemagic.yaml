@@ -1,79 +1,379 @@
 workflows:
-  ios-site-wrapper:
-    name: iOS WebView IPA Builder
+  ios-quiz-game:
+    name: ZarkovQuiz Offline IPA Builder
     instance_type: mac_mini_m2
     environment:
       xcode: latest
     scripts:
-      - name: Build minimal iOS WebView app
+      - name: Build ZarkovQuiz iOS app
         script: |
           set -e
-          APP_NAME="ZarkovApp"
-          BUNDLE_ID="com.zarkov.webview"
-          SITE_URL="https://zarkov569.github.io/"
+          APP=build/Payload/ZarkovQuiz.app
+          rm -rf build ZarkovQuiz.ipa
+          mkdir -p $APP
 
-          rm -rf build "${APP_NAME}.ipa"
-          mkdir -p build/Payload/${APP_NAME}.app
-
-          cat <<EOF > build/Payload/${APP_NAME}.app/Info.plist
+          cat <<'EOF' > $APP/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleExecutable</key>
-            <string>${APP_NAME}</string>
-            <key>CFBundleIdentifier</key>
-            <string>${BUNDLE_ID}</string>
-            <key>CFBundleName</key>
-            <string>${APP_NAME}</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>1.0</string>
-            <key>CFBundleVersion</key>
-            <string>1</string>
-            <key>LSRequiresIPhoneOS</key>
-            <true/>
-            <key>UILaunchStoryboardName</key>
-            <string>LaunchScreen</string>
+            <key>CFBundleExecutable</key><string>ZarkovQuiz</string>
+            <key>CFBundleIdentifier</key><string>com.zarkov.quiz</string>
+            <key>CFBundleName</key><string>ZarkovQuiz</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.1</string>
+            <key>CFBundleVersion</key><string>2</string>
+            <key>MinimumOSVersion</key><string>16.0</string>
+            <key>NSLocalNetworkUsageDescription</key><string>بۆ یاریکرن دگەل هەڤالی</string>
+            <key>NSBluetoothAlwaysUsageDescription</key><string>بۆ یاریکرن دگەل هەڤالی</string>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>UILaunchScreen</key><dict/>
+            <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+            <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+            <key>NSBonjourServices</key><array><string>_quizfr._tcp</string><string>_quizfr._udp</string></array>
+            <key>CFBundleIcons</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array></dict></dict>
+            <key>CFBundleIcons~ipad</key><dict><key>CFBundlePrimaryIcon</key><dict><key>CFBundleIconFiles</key><array><string>AppIcon60x60</string><string>AppIcon76x76</string></array></dict></dict>
           </dict>
           </plist>
           EOF
 
-          cat <<'EOF' > build/main.swift
-          import UIKit
-          import WebKit
+          cat <<'EOF' > build/App.swift
+          import SwiftUI
+          import MultipeerConnectivity
 
-          class ViewController: UIViewController {
-              override func viewDidLoad() {
-                  super.viewDidLoad()
-                  let webView = WKWebView(frame: view.bounds)
-                  webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-                  view.addSubview(webView)
-                  if let url = URL(string: "https://zarkov569.github.io/") {
-                      webView.load(URLRequest(url: url))
+          struct Question: Codable, Identifiable {
+              var id = UUID()
+              var text: String
+              var options: [String]
+              var answer: String
+          }
+
+          struct Message: Codable {
+              var kind: String          // "mine", "start", "score"
+              var questions: [Question]?
+              var score: Int?
+          }
+
+          struct OldQuestion: Codable {
+              let question: String
+              let options: [String]
+              let correctIndex: Int
+          }
+
+          final class Model: NSObject, ObservableObject {
+              @Published var questions: [Question] = [] { didSet { save() } }
+              @Published var found: [MCPeerID] = []
+              @Published var friend: String?
+              @Published var isHost = false
+              @Published var online = false
+              @Published var invitedBy: String?
+              @Published var game: [Question]?
+              @Published var friendScore: Int?
+              var samePhone = false
+
+              private var theirs: [Question] = []
+              private var reply: ((Bool, MCSession?) -> Void)?
+              private var session: MCSession?
+              private var advertiser: MCNearbyServiceAdvertiser?
+              private var browser: MCNearbyServiceBrowser?
+              private let service = "quizfr"
+
+              override init() {
+                  super.init()
+                  if let d = UserDefaults.standard.data(forKey: "q"),
+                     let q = try? JSONDecoder().decode([Question].self, from: d) {
+                      questions = q
+                  } else if let d = UserDefaults.standard.data(forKey: "zarkov_offline_questions_v1"),
+                            let old = try? JSONDecoder().decode([OldQuestion].self, from: d) {
+                      questions = old.map { Question(text: $0.question, options: $0.options, answer: $0.options[$0.correctIndex]) }
+                  } else {
+                      questions = [
+                          Question(text: "پایتەختێ کوردستانێ کیژە؟", options: ["هەولێر", "دهوک", "سلێمانی", "زاخۆ"], answer: "هەولێر"),
+                          Question(text: "٧ × ٨ دکەتە چەند؟", options: ["٥٦", "٥٤", "٦٤", "٤٨"], answer: "٥٦"),
+                          Question(text: "نەورۆز کەنگییە؟", options: ["٢١ ئادارێ", "١ نیسانێ", "١٤ تەموزێ", "١ ئادارێ"], answer: "٢١ ئادارێ")
+                      ]
+                  }
+              }
+
+              private func save() {
+                  UserDefaults.standard.set(try? JSONEncoder().encode(questions), forKey: "q")
+              }
+
+              func connect(name: String, host: Bool) {
+                  stop()
+                  let clean = String(name.trimmingCharacters(in: .whitespaces).prefix(15))
+                  let peer = MCPeerID(displayName: clean.isEmpty ? "یاریزان" : clean)
+                  let s = MCSession(peer: peer, securityIdentity: nil, encryptionPreference: .required)
+                  s.delegate = self
+                  session = s
+                  isHost = host
+                  online = true
+                  if host {
+                      browser = MCNearbyServiceBrowser(peer: peer, serviceType: service)
+                      browser?.delegate = self
+                      browser?.startBrowsingForPeers()
+                  } else {
+                      advertiser = MCNearbyServiceAdvertiser(peer: peer, discoveryInfo: nil, serviceType: service)
+                      advertiser?.delegate = self
+                      advertiser?.startAdvertisingPeer()
+                  }
+              }
+
+              func stop() {
+                  advertiser?.stopAdvertisingPeer()
+                  browser?.stopBrowsingForPeers()
+                  session?.disconnect()
+                  session = nil
+                  found = []; theirs = []; friend = nil; online = false; isHost = false
+              }
+
+              func invite(_ peer: MCPeerID) {
+                  guard let s = session else { return }
+                  browser?.invitePeer(peer, to: s, withContext: nil, timeout: 30)
+              }
+
+              func answerInvite(_ yes: Bool) {
+                  reply?(yes, session)
+                  reply = nil
+              }
+
+              private func send(_ m: Message) {
+                  guard let s = session, !s.connectedPeers.isEmpty,
+                        let d = try? JSONEncoder().encode(m) else { return }
+                  try? s.send(d, toPeers: s.connectedPeers, with: .reliable)
+              }
+
+              private func begin(_ list: [Question]) {
+                  friendScore = nil
+                  game = list.map { q in
+                      var c = q
+                      c.options.shuffle()
+                      return c
+                  }
+              }
+
+              func start() {
+                  let all = Array((questions + (friend == nil ? [] : theirs)).shuffled().prefix(10))
+                  guard !all.isEmpty else { return }
+                  send(Message(kind: "start", questions: all))
+                  begin(all)
+              }
+
+              func finish(score: Int) { send(Message(kind: "score", score: score)) }
+          }
+
+          extension Model: MCSessionDelegate, MCNearbyServiceBrowserDelegate, MCNearbyServiceAdvertiserDelegate {
+              func session(_ s: MCSession, peer: MCPeerID, didChange state: MCSessionState) {
+                  DispatchQueue.main.async {
+                      guard s === self.session else { return }
+                      if state == .connected {
+                          self.friend = peer.displayName
+                          if !self.isHost { self.send(Message(kind: "mine", questions: self.questions)) }
+                      } else if state == .notConnected {
+                          self.friend = nil
+                      }
+                  }
+              }
+              func session(_ s: MCSession, didReceive data: Data, fromPeer: MCPeerID) {
+                  guard let m = try? JSONDecoder().decode(Message.self, from: data) else { return }
+                  DispatchQueue.main.async {
+                      switch m.kind {
+                      case "mine": self.theirs = m.questions ?? []
+                      case "start": self.begin(m.questions ?? [])
+                      default: self.friendScore = m.score
+                      }
+                  }
+              }
+              func session(_ s: MCSession, didReceive stream: InputStream, withName: String, fromPeer: MCPeerID) {}
+              func session(_ s: MCSession, didStartReceivingResourceWithName: String, fromPeer: MCPeerID, with: Progress) {}
+              func session(_ s: MCSession, didFinishReceivingResourceWithName: String, fromPeer: MCPeerID, at: URL?, withError: Error?) {}
+
+              func browser(_ b: MCNearbyServiceBrowser, foundPeer peer: MCPeerID, withDiscoveryInfo: [String: String]?) {
+                  DispatchQueue.main.async { if !self.found.contains(peer) { self.found.append(peer) } }
+              }
+              func browser(_ b: MCNearbyServiceBrowser, lostPeer peer: MCPeerID) {
+                  DispatchQueue.main.async { self.found.removeAll { $0 == peer } }
+              }
+              func advertiser(_ a: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peer: MCPeerID,
+                              withContext: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
+                  DispatchQueue.main.async {
+                      self.reply = invitationHandler
+                      self.invitedBy = peer.displayName
                   }
               }
           }
 
           @main
-          class AppDelegate: UIResponder, UIApplicationDelegate {
-              var window: UIWindow?
-              func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-                  let win = UIWindow(frame: UIScreen.main.bounds)
-                  win.rootViewController = ViewController()
-                  win.makeKeyAndVisible()
-                  window = win
-                  return true
+          struct QuizApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      HomeView().environment(\.layoutDirection, .rightToLeft)
+                  }
+              }
+          }
+
+          struct HomeView: View {
+              @StateObject private var model = Model()
+              @AppStorage("name") private var name = ""
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          Section {
+                              TextField("ناڤێ تە", text: $name)
+                              NavigationLink("پسیارێن من") { EditorView(model: model) }
+                              Button("ب تنێ یاری بکە") { model.stop(); model.samePhone = false; model.start() }
+                              Button("دوو یاریزان ل سەر ئێک مۆبایل") { model.stop(); model.samePhone = true; model.start() }
+                              ShareLink("داوەتنامەیەکێ بهنێرە", item: "وەرە یاریا ZarkovQuiz دگەل من بکە!")
+                          }
+                          Section("دگەل هەڤالێ خۆ (بێ ئینتەرنێت)") {
+                              Button("هەڤالی داوەت بکە") { model.samePhone = false; model.connect(name: name, host: true) }
+                              Button("چاڤەرێی داوەتێ بە") { model.samePhone = false; model.connect(name: name, host: false) }
+                              if let f = model.friend {
+                                  Text("گرێدایی دگەل \(f)").foregroundStyle(.green)
+                                  if model.isHost {
+                                      Button("دەست پێ بکە") { model.start() }.bold()
+                                  } else {
+                                      Text("چاڤەرێبە هەڤالێ تە دەست پێ بکەت")
+                                  }
+                              } else if model.online {
+                                  HStack {
+                                      ProgressView()
+                                      Text(model.isHost ? "ل هەڤالی دگەڕیێت…" : "چاڤەرێی داوەتێ…")
+                                  }
+                                  ForEach(model.found, id: \.self) { p in
+                                      Button("داوەتکرن: \(p.displayName)") { model.invite(p) }
+                                  }
+                              }
+                              if model.online {
+                                  Button("ڕاوەستاندن", role: .destructive) { model.stop() }
+                              }
+                          }
+                      }
+                      .navigationTitle("کویز")
+                      .alert("\(model.invitedBy ?? "") تە داوەت دکەت",
+                             isPresented: Binding(get: { model.invitedBy != nil },
+                                                  set: { if !$0 { model.invitedBy = nil } })) {
+                          Button("قەبوول") { model.answerInvite(true) }
+                          Button("نە", role: .cancel) { model.answerInvite(false) }
+                      }
+                      .fullScreenCover(isPresented: Binding(get: { model.game != nil },
+                                                            set: { if !$0 { model.game = nil } })) {
+                          GameView(model: model).environment(\.layoutDirection, .rightToLeft)
+                      }
+                  }
+                  .tint(.indigo)
+              }
+          }
+
+          struct GameView: View {
+              @ObservedObject var model: Model
+              @State private var index = 0
+              @State private var score = 0
+              @State private var picked: String?
+              @State private var score2 = 0
+
+              var body: some View {
+                  VStack(spacing: 16) {
+                      let list = model.game ?? []
+                      if index < list.count {
+                          let q = list[index]
+                          Text("پسیار \(index + 1) ژ \(list.count)").foregroundStyle(.secondary)
+                          if model.samePhone { Text("نۆرە: یاریزان \(index % 2 + 1)").bold() }
+                          Text(q.text).font(.title2.bold()).multilineTextAlignment(.center)
+                          ForEach(Array(q.options.enumerated()), id: \.offset) { _, o in
+                              Button { choose(o, q) } label: {
+                                  Text(o).frame(maxWidth: .infinity).padding(8)
+                              }
+                              .buttonStyle(.borderedProminent)
+                              .tint(picked == nil ? .indigo : o == q.answer ? .green : o == picked ? .red : .gray)
+                          }
+                      } else {
+                          if model.samePhone {
+                              Text("یاریزان ١: \(score)").font(.largeTitle.bold())
+                              Text("یاریزان ٢: \(score2)").font(.largeTitle.bold())
+                          } else {
+                              Text("خالێن تە: \(score) ژ \(list.count)").font(.largeTitle.bold())
+                          }
+                          if let f = model.friend {
+                              if let s = model.friendScore {
+                                  Text("خالێن \(f): \(s)").font(.title)
+                                  Text(score == s ? "هەوە وەکهەڤ ئینا" : score > s ? "تە بردەوە!" : "هەڤالێ تە بردەوە").font(.title2)
+                              } else {
+                                  Text("چاڤەرێی \(f)…")
+                              }
+                          }
+                      }
+                      Button("دەرکەڤە") { model.game = nil }.padding(.top)
+                  }
+                  .padding()
+              }
+
+              private func choose(_ o: String, _ q: Question) {
+                  guard picked == nil else { return }
+                  picked = o
+                  if o == q.answer {
+                      if model.samePhone && index % 2 == 1 { score2 += 1 } else { score += 1 }
+                  }
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                      picked = nil
+                      index += 1
+                      if index == model.game?.count { model.finish(score: score) }
+                  }
+              }
+          }
+
+          struct EditorView: View {
+              @ObservedObject var model: Model
+              @State private var text = ""
+              @State private var options = ["", "", "", ""]
+
+              var body: some View {
+                  List {
+                      Section("پسیارەکا نوی") {
+                          TextField("پسیار", text: $text)
+                          TextField("بەرسڤا دروست", text: $options[0])
+                          ForEach(1..<4, id: \.self) { i in
+                              TextField("بەرسڤا خەلەت", text: $options[i])
+                          }
+                          Button("زێدە بکە") {
+                              model.questions.append(Question(text: text, options: options, answer: options[0]))
+                              text = ""
+                              options = ["", "", "", ""]
+                          }
+                          .disabled(text.isEmpty || options.contains("") || Set(options).count < 4)
+                      }
+                      Section("هەمی پسیار") {
+                          ForEach(model.questions) { Text($0.text) }
+                              .onDelete { model.questions.remove(atOffsets: $0) }
+                      }
+                  }
+                  .navigationTitle("پسیارێن من")
               }
           }
           EOF
 
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          swiftc -sdk "$SDK_PATH" -target arm64-apple-ios15.0 -parse-as-library build/main.swift -o build/Payload/${APP_NAME}.app/${APP_NAME}
+          cat <<'EOF' > build/icon.py
+          from PIL import Image,ImageDraw,ImageFont
+          im=Image.new("RGB",(1024,1024),"#3b2f9e");d=ImageDraw.Draw(im)
+          f=lambda s:ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial Bold.ttf",s)
+          d.rounded_rectangle((110,130,700,590),110,fill="#ffc83d");d.polygon([(200,560),(190,720),(370,585)],fill="#ffc83d")
+          d.rounded_rectangle((440,390,920,750),100,fill="#ff5d73");d.polygon([(820,720),(850,850),(660,745)],fill="#ff5d73")
+          d.text((370,330),"?",font=f(330),fill="#3b2f9e",anchor="mm")
+          d.text((690,575),"!",font=f(240),fill="white",anchor="mm")
+          d.text((512,930),"QUIZ",font=f(120),fill="white",anchor="mm")
+          im.save("build/icon.png")
+          EOF
+          python3 -m venv build/venv
+          build/venv/bin/pip install -q pillow
+          build/venv/bin/python build/icon.py
+          sips -z 120 120 build/icon.png --out "$APP/AppIcon60x60@2x.png"
+          sips -z 180 180 build/icon.png --out "$APP/AppIcon60x60@3x.png"
+          sips -z 152 152 build/icon.png --out "$APP/AppIcon76x76@2x~ipad.png"
 
-          (cd build && zip -qry "../${APP_NAME}.ipa" Payload)
-          ls -lh "${APP_NAME}.ipa"
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          swiftc -sdk "$SDK_PATH" -target arm64-apple-ios16.0 -swift-version 5 -parse-as-library build/App.swift -o $APP/ZarkovQuiz
+
+          (cd build && zip -qry ../ZarkovQuiz.ipa Payload)
+          ls -lh ZarkovQuiz.ipa
     artifacts:
       - "*.ipa"
-      - "build/*.ipa"
