@@ -5,7 +5,7 @@ workflows:
     environment:
       xcode: latest
     scripts:
-      - name: Build ZarkovQuiz iOS app with Icon
+      - name: Build ZarkovQuiz iOS app with Icon & Sound
         script: |
           set -e
           APP_NAME="ZarkovQuiz"
@@ -14,7 +14,6 @@ workflows:
           rm -rf build "${APP_NAME}.ipa"
           mkdir -p build/Payload/${APP_NAME}.app
 
-          # ئەگەر icon.png د ڕیپۆزیتۆریایێ دا هەبوو بکار بینە؛ ئەگەر نەبوو، وێنەیەکێ Dark/Neon یێ 1024x1024 ب Python چێکە
           if [ -f "icon.png" ]; then
             cp "icon.png" build/icon_src.png
           else
@@ -42,7 +41,6 @@ workflows:
           PY
           fi
 
-          # گوهۆڕینا وێنەی بۆ قەبارەیا AppIcon و دانانا وێ د ناڤ .app دا
           sips -z 180 180 build/icon_src.png --out build/Payload/${APP_NAME}.app/AppIcon60x60@3x.png >/dev/null 2>&1 || cp build/icon_src.png build/Payload/${APP_NAME}.app/AppIcon60x60@3x.png
           sips -z 167 167 build/icon_src.png --out build/Payload/${APP_NAME}.app/AppIcon83.5x83.5@2x.png >/dev/null 2>&1 || cp build/icon_src.png build/Payload/${APP_NAME}.app/AppIcon83.5x83.5@2x.png
           cp build/icon_src.png build/Payload/${APP_NAME}.app/iTunesArtwork@2x.png
@@ -97,6 +95,7 @@ workflows:
 
           cat <<'EOF' > build/main.swift
           import UIKit
+          import AudioToolbox
 
           struct QuizQuestion: Codable {
               let question: String
@@ -106,11 +105,13 @@ workflows:
 
           final class QuizViewController: UIViewController {
               private let storageKey = "zarkov_offline_questions_v1"
+              private let soundKey = "zarkov_sound_enabled_v1"
               private let roomCode: String = {
                   let num = Int.random(in: 100...999)
                   return "ZRK-\(num)"
               }()
 
+              private var soundEnabled = true
               private var questions: [QuizQuestion] = []
               private var currentIndex = 0
               private var p1Score = 0
@@ -118,6 +119,7 @@ workflows:
               private var activePlayer = 1
 
               private let headerLabel = UILabel()
+              private let soundButton = UIButton(type: .system)
               private let scoreLabel = UILabel()
               private let questionLabel = UILabel()
               private var optionButtons: [UIButton] = []
@@ -129,9 +131,32 @@ workflows:
               override func viewDidLoad() {
                   super.viewDidLoad()
                   view.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.12, alpha: 1.0)
+                  if UserDefaults.standard.object(forKey: soundKey) != nil {
+                      soundEnabled = UserDefaults.standard.bool(forKey: soundKey)
+                  }
                   loadQuestions()
                   setupUI()
+                  updateSoundButtonTitle()
                   renderQuestion()
+              }
+
+              private func playTone(_ id: SystemSoundID) {
+                  guard soundEnabled else { return }
+                  AudioServicesPlaySystemSound(id)
+              }
+
+              private func updateSoundButtonTitle() {
+                  soundButton.setTitle(soundEnabled ? "🔊 دەنگ: ON" : "🔇 دەنگ: OFF", for: .normal)
+                  soundButton.backgroundColor = soundEnabled
+                      ? UIColor.systemCyan.withAlphaComponent(0.22)
+                      : UIColor(white: 0.18, alpha: 1.0)
+              }
+
+              @objc private func toggleSound() {
+                  soundEnabled.toggle()
+                  UserDefaults.standard.set(soundEnabled, forKey: soundKey)
+                  updateSoundButtonTitle()
+                  playTone(1104)
               }
 
               private func loadQuestions() {
@@ -163,11 +188,22 @@ workflows:
               }
 
               private func setupUI() {
-                  headerLabel.text = "ZARKOV QUIZ • ROOM: \(roomCode)"
+                  headerLabel.text = "ZARKOV QUIZ • \(roomCode)"
                   headerLabel.textColor = .systemCyan
-                  headerLabel.font = .boldSystemFont(ofSize: 16)
-                  headerLabel.textAlignment = .center
+                  headerLabel.font = .boldSystemFont(ofSize: 15)
                   headerLabel.translatesAutoresizingMaskIntoConstraints = false
+
+                  soundButton.setTitleColor(.white, for: .normal)
+                  soundButton.titleLabel?.font = .boldSystemFont(ofSize: 13)
+                  soundButton.layer.cornerRadius = 8
+                  soundButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+                  soundButton.addTarget(self, action: #selector(toggleSound), for: .touchUpInside)
+
+                  let topBar = UIStackView(arrangedSubviews: [headerLabel, soundButton])
+                  topBar.axis = .horizontal
+                  topBar.alignment = .center
+                  topBar.distribution = .equalSpacing
+                  topBar.translatesAutoresizingMaskIntoConstraints = false
 
                   scoreLabel.textColor = .white
                   scoreLabel.font = .systemFont(ofSize: 15, weight: .semibold)
@@ -232,7 +268,7 @@ workflows:
                   nextButton.translatesAutoresizingMaskIntoConstraints = false
                   nextButton.addTarget(self, action: #selector(nextQuestion), for: .touchUpInside)
 
-                  view.addSubview(headerLabel)
+                  view.addSubview(topBar)
                   view.addSubview(scoreLabel)
                   view.addSubview(questionLabel)
                   view.addSubview(optionsStack)
@@ -241,11 +277,11 @@ workflows:
                   view.addSubview(nextButton)
 
                   NSLayoutConstraint.activate([
-                      headerLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
-                      headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
-                      headerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+                      topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
+                      topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18),
+                      topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
 
-                      scoreLabel.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 6),
+                      scoreLabel.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
                       scoreLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
 
                       questionLabel.topAnchor.constraint(equalTo: scoreLabel.bottomAnchor, constant: 20),
@@ -292,27 +328,32 @@ workflows:
                       sender.backgroundColor = .systemGreen
                       if activePlayer == 1 { p1Score += 10 } else { p2Score += 10 }
                       feedbackLabel.text = "دروستە! (+10 بۆ Player \(activePlayer))"
+                      playTone(1025)
                   } else {
                       sender.backgroundColor = .systemRed
                       optionButtons[q.correctIndex].backgroundColor = .systemGreen
                       feedbackLabel.text = "خەلەت بوو! بەرسڤا دروست دیار بوو."
+                      playTone(1053)
                   }
                   scoreLabel.text = "نۆرە: Player \(activePlayer)  |  P1: \(p1Score)  -  P2: \(p2Score)"
               }
 
               @objc private func nextQuestion() {
+                  playTone(1104)
                   activePlayer = (activePlayer == 1) ? 2 : 1
                   currentIndex = (currentIndex + 1) % max(1, questions.count)
                   renderQuestion()
               }
 
               @objc private func inviteFriend() {
+                  playTone(1104)
                   let text = "وەرە یارییا ZarkovQuiz! کۆدێ ژوورێ: \(roomCode) — ئەنجامێ من: \(p1Score) خاڵ."
                   let vc = UIActivityViewController(activityItems: [text], applicationActivities: nil)
                   present(vc, animated: true)
               }
 
               @objc private func openAddQuestion() {
+                  playTone(1104)
                   let alert = UIAlertController(
                       title: "دانانا پرسیارا نوو (ئۆفلاین)",
                       message: "پرسیار، ٤ هەلبژاردە، و ژمارەیا بەرسڤا ڕاست (0، 1، 2، 3) بنڤیسە",
@@ -344,6 +385,7 @@ workflows:
                       self.currentIndex = self.questions.count - 1
                       self.renderQuestion()
                       self.feedbackLabel.text = "پرسیار ب سەرکەفتی ل سەر ئامرازی هاتە هەلگرتن."
+                      self.playTone(1025)
                   })
                   alert.addAction(UIAlertAction(title: "پاشگەزبوون", style: .cancel))
                   present(alert, animated: true)
@@ -373,7 +415,7 @@ workflows:
           EOF
 
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          swiftc -sdk "$SDK_PATH" -target arm64-apple-ios15.0 -parse-as-library build/main.swift -o build/Payload/${APP_NAME}.app/${APP_NAME}
+          swiftc -sdk "$SDK_PATH" -target arm64-apple-ios15.0 -parse-as-library build/main.swift -framework AudioToolbox -o build/Payload/${APP_NAME}.app/${APP_NAME}
 
           (cd build && zip -qry "../${APP_NAME}.ipa" Payload)
           ls -lh "${APP_NAME}.ipa"
