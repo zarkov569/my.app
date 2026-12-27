@@ -1,423 +1,199 @@
 workflows:
-  ios-quiz-game:
-    name: ZarkovQuiz iOS IPA Builder
+  ios-signer:
+    name: ZarkovSigner IPA Builder
     instance_type: mac_mini_m2
     environment:
       xcode: latest
     scripts:
-      - name: Build ZarkovQuiz iOS app with Icon & Sound
+      - name: Build ZarkovSigner
         script: |
           set -e
-          APP_NAME="ZarkovQuiz"
-          BUNDLE_ID="com.zarkov.quiz"
-
-          rm -rf build "${APP_NAME}.ipa"
-          mkdir -p build/Payload/${APP_NAME}.app
-
-          if [ -f "icon.png" ]; then
-            cp "icon.png" build/icon_src.png
-          else
-            python3 - <<'PY'
-          import zlib, struct
-          W, H = 1024, 1024
-          def png_chunk(tag, data):
-              return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
-          raw = bytearray()
-          for y in range(H):
-              raw.append(0)
-              for x in range(W):
-                  dx, dy = (x - W/2) / (W/2), (y - H/2) / (H/2)
-                  d = (dx*dx + dy*dy) ** 0.5
-                  if d < 0.42:
-                      r, g, b = 0, 229, 255
-                  elif d < 0.72:
-                      r, g, b = 88, 65, 216
-                  else:
-                      r, g, b = 14, 18, 30
-                  raw.extend((r, g, b, 255))
-          ihdr = struct.pack("!IIBBBBB", W, H, 8, 6, 0, 0, 0)
-          png = b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + png_chunk(b"IEND", b"")
-          open("build/icon_src.png", "wb").write(png)
-          PY
-          fi
-
-          sips -z 180 180 build/icon_src.png --out build/Payload/${APP_NAME}.app/AppIcon60x60@3x.png >/dev/null 2>&1 || cp build/icon_src.png build/Payload/${APP_NAME}.app/AppIcon60x60@3x.png
-          sips -z 167 167 build/icon_src.png --out build/Payload/${APP_NAME}.app/AppIcon83.5x83.5@2x.png >/dev/null 2>&1 || cp build/icon_src.png build/Payload/${APP_NAME}.app/AppIcon83.5x83.5@2x.png
-          cp build/icon_src.png build/Payload/${APP_NAME}.app/iTunesArtwork@2x.png
-
-          cat <<EOF > build/Payload/${APP_NAME}.app/Info.plist
+          APP=build/Payload/ZarkovSigner.app
+          rm -rf build ZarkovSigner.ipa
+          mkdir -p $APP
+          cat <<'EOF' > $APP/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>CFBundleExecutable</key>
-            <string>${APP_NAME}</string>
-            <key>CFBundleIdentifier</key>
-            <string>${BUNDLE_ID}</string>
-            <key>CFBundleName</key>
-            <string>${APP_NAME}</string>
-            <key>CFBundleIconName</key>
-            <string>AppIcon</string>
-            <key>CFBundleIcons</key>
-            <dict>
-              <key>CFBundlePrimaryIcon</key>
-              <dict>
-                <key>CFBundleIconFiles</key>
-                <array>
-                  <string>AppIcon60x60@3x</string>
-                </array>
-              </dict>
-            </dict>
-            <key>CFBundleIcons~ipad</key>
-            <dict>
-              <key>CFBundlePrimaryIcon</key>
-              <dict>
-                <key>CFBundleIconFiles</key>
-                <array>
-                  <string>AppIcon60x60@3x</string>
-                  <string>AppIcon83.5x83.5@2x</string>
-                </array>
-              </dict>
-            </dict>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>1.0</string>
-            <key>CFBundleVersion</key>
-            <string>1</string>
-            <key>LSRequiresIPhoneOS</key>
-            <true/>
-            <key>UILaunchStoryboardName</key>
-            <string>LaunchScreen</string>
+            <key>CFBundleExecutable</key><string>ZarkovSigner</string>
+            <key>CFBundleIdentifier</key><string>com.zarkov.signer</string>
+            <key>CFBundleName</key><string>ZarkovSigner</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>MinimumOSVersion</key><string>16.0</string>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>UILaunchScreen</key><dict/>
           </dict>
           </plist>
           EOF
+          cat <<'EOF' > build/App.swift
+          import SwiftUI
+          import UniformTypeIdentifiers
 
-          cat <<'EOF' > build/main.swift
-          import UIKit
-          import AudioToolbox
-
-          struct QuizQuestion: Codable {
-              let question: String
-              let options: [String]
-              let correctIndex: Int
+          struct Reply: Codable {
+              var url: String?
+              var title: String?
+              var version: String?
+              var error: String?
           }
 
-          final class QuizViewController: UIViewController {
-              private let storageKey = "zarkov_offline_questions_v1"
-              private let soundKey = "zarkov_sound_enabled_v1"
-              private let roomCode: String = {
-                  let num = Int.random(in: 100...999)
-                  return "ZRK-\(num)"
-              }()
-
-              private var soundEnabled = true
-              private var questions: [QuizQuestion] = []
-              private var currentIndex = 0
-              private var p1Score = 0
-              private var p2Score = 0
-              private var activePlayer = 1
-
-              private let headerLabel = UILabel()
-              private let soundButton = UIButton(type: .system)
-              private let scoreLabel = UILabel()
-              private let questionLabel = UILabel()
-              private var optionButtons: [UIButton] = []
-              private let inviteButton = UIButton(type: .system)
-              private let addButton = UIButton(type: .system)
-              private let nextButton = UIButton(type: .system)
-              private let feedbackLabel = UILabel()
-
-              override func viewDidLoad() {
-                  super.viewDidLoad()
-                  view.backgroundColor = UIColor(red: 0.06, green: 0.07, blue: 0.12, alpha: 1.0)
-                  if UserDefaults.standard.object(forKey: soundKey) != nil {
-                      soundEnabled = UserDefaults.standard.bool(forKey: soundKey)
-                  }
-                  loadQuestions()
-                  setupUI()
-                  updateSoundButtonTitle()
-                  renderQuestion()
+          enum Secret {
+              static func query(_ k: String) -> [String: Any] {
+                  [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: k]
               }
-
-              private func playTone(_ id: SystemSoundID) {
-                  guard soundEnabled else { return }
-                  AudioServicesPlaySystemSound(id)
+              static func save(_ k: String, _ v: String) {
+                  SecItemDelete(query(k) as CFDictionary)
+                  var q = query(k)
+                  q[kSecValueData as String] = Data(v.utf8)
+                  SecItemAdd(q as CFDictionary, nil)
               }
-
-              private func updateSoundButtonTitle() {
-                  soundButton.setTitle(soundEnabled ? "🔊 دەنگ: ON" : "🔇 دەنگ: OFF", for: .normal)
-                  soundButton.backgroundColor = soundEnabled
-                      ? UIColor.systemCyan.withAlphaComponent(0.22)
-                      : UIColor(white: 0.18, alpha: 1.0)
+              static func load(_ k: String) -> String {
+                  var q = query(k)
+                  q[kSecReturnData as String] = true
+                  var r: AnyObject?
+                  SecItemCopyMatching(q as CFDictionary, &r)
+                  return (r as? Data).flatMap { String(data: $0, encoding: .utf8) } ?? ""
               }
+          }
 
-              @objc private func toggleSound() {
-                  soundEnabled.toggle()
-                  UserDefaults.standard.set(soundEnabled, forKey: soundKey)
-                  updateSoundButtonTitle()
-                  playTone(1104)
+          let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+          func local(_ k: String) -> URL { docs.appendingPathComponent(k) }
+          func exists(_ k: String) -> Bool { FileManager.default.fileExists(atPath: local(k).path) }
+
+          func makeBody(boundary: String, password: String) throws -> URL {
+              let body = FileManager.default.temporaryDirectory.appendingPathComponent("body")
+              _ = FileManager.default.createFile(atPath: body.path, contents: nil)
+              let out = try FileHandle(forWritingTo: body)
+              defer { try? out.close() }
+              func put(_ s: String) throws { try out.write(contentsOf: Data(s.utf8)) }
+              try put("--\(boundary)\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n\(password)\r\n")
+              for k in ["prov", "p12", "ipa"] {
+                  try put("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(k)\"; filename=\"\(k)\"\r\n\r\n")
+                  let input = try FileHandle(forReadingFrom: local(k))
+                  defer { try? input.close() }
+                  while let d = try input.read(upToCount: 1 << 20), !d.isEmpty { try out.write(contentsOf: d) }
+                  try put("\r\n")
               }
+              try put("--\(boundary)--\r\n")
+              return body
+          }
 
-              private func loadQuestions() {
-                  if let data = UserDefaults.standard.data(forKey: storageKey),
-                     let decoded = try? JSONDecoder().decode([QuizQuestion].self, from: data),
-                     !decoded.isEmpty {
-                      questions = decoded
-                  } else {
-                      questions = [
-                          QuizQuestion(
-                              question: "پایتەختێ هەرێما کوردستانێ کیشک باژێرە؟",
-                              options: ["دهۆک", "هەولێر", "سلێمانی", "زاخۆ"],
-                              correctIndex: 1
-                          ),
-                          QuizQuestion(
-                              question: "چ زمانەک بۆ چێکرنا بەرنامەیێن iOS ب شێوەیێ سەرەکی دهێتە بکارئینان؟",
-                              options: ["Swift", "PHP", "SQL", "CSS"],
-                              correctIndex: 0
-                          )
-                      ]
-                      saveQuestions()
-                  }
-              }
+          struct ContentView: View {
+              @AppStorage("server") private var server = ""
+              @AppStorage("history") private var history = ""
+              @State private var key = Secret.load("key")
+              @State private var password = Secret.load("pass")
+              @State private var picking = ""
+              @State private var showPicker = false
+              @State private var busy = false
+              @State private var status = ""
+              @State private var link: URL?
+              @State private var refresh = 0
 
-              private func saveQuestions() {
-                  if let data = try? JSONEncoder().encode(questions) {
-                      UserDefaults.standard.set(data, forKey: storageKey)
-                  }
-              }
-
-              private func setupUI() {
-                  headerLabel.text = "ZARKOV QUIZ • \(roomCode)"
-                  headerLabel.textColor = .systemCyan
-                  headerLabel.font = .boldSystemFont(ofSize: 15)
-                  headerLabel.translatesAutoresizingMaskIntoConstraints = false
-
-                  soundButton.setTitleColor(.white, for: .normal)
-                  soundButton.titleLabel?.font = .boldSystemFont(ofSize: 13)
-                  soundButton.layer.cornerRadius = 8
-                  soundButton.contentEdgeInsets = UIEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-                  soundButton.addTarget(self, action: #selector(toggleSound), for: .touchUpInside)
-
-                  let topBar = UIStackView(arrangedSubviews: [headerLabel, soundButton])
-                  topBar.axis = .horizontal
-                  topBar.alignment = .center
-                  topBar.distribution = .equalSpacing
-                  topBar.translatesAutoresizingMaskIntoConstraints = false
-
-                  scoreLabel.textColor = .white
-                  scoreLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-                  scoreLabel.textAlignment = .center
-                  scoreLabel.translatesAutoresizingMaskIntoConstraints = false
-
-                  questionLabel.textColor = .white
-                  questionLabel.font = .boldSystemFont(ofSize: 20)
-                  questionLabel.numberOfLines = 0
-                  questionLabel.textAlignment = .center
-                  questionLabel.translatesAutoresizingMaskIntoConstraints = false
-
-                  let optionsStack = UIStackView()
-                  optionsStack.axis = .vertical
-                  optionsStack.spacing = 10
-                  optionsStack.translatesAutoresizingMaskIntoConstraints = false
-
-                  for i in 0..<4 {
-                      let btn = UIButton(type: .system)
-                      btn.tag = i
-                      btn.backgroundColor = UIColor(white: 0.16, alpha: 1.0)
-                      btn.setTitleColor(.white, for: .normal)
-                      btn.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
-                      btn.layer.cornerRadius = 12
-                      btn.heightAnchor.constraint(equalToConstant: 48).isActive = true
-                      btn.addTarget(self, action: #selector(answerTapped(_:)), for: .touchUpInside)
-                      optionButtons.append(btn)
-                      optionsStack.addArrangedSubview(btn)
-                  }
-
-                  feedbackLabel.textColor = .systemYellow
-                  feedbackLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-                  feedbackLabel.textAlignment = .center
-                  feedbackLabel.numberOfLines = 0
-                  feedbackLabel.translatesAutoresizingMaskIntoConstraints = false
-
-                  inviteButton.setTitle("Invite هەڤال", for: .normal)
-                  inviteButton.backgroundColor = .systemIndigo
-                  inviteButton.setTitleColor(.white, for: .normal)
-                  inviteButton.layer.cornerRadius = 10
-                  inviteButton.addTarget(self, action: #selector(inviteFriend), for: .touchUpInside)
-
-                  addButton.setTitle("+ پرسیار دانێ", for: .normal)
-                  addButton.backgroundColor = .systemTeal
-                  addButton.setTitleColor(.white, for: .normal)
-                  addButton.layer.cornerRadius = 10
-                  addButton.addTarget(self, action: #selector(openAddQuestion), for: .touchUpInside)
-
-                  let actionsStack = UIStackView(arrangedSubviews: [inviteButton, addButton])
-                  actionsStack.axis = .horizontal
-                  actionsStack.distribution = .fillEqually
-                  actionsStack.spacing = 10
-                  actionsStack.heightAnchor.constraint(equalToConstant: 44).isActive = true
-                  actionsStack.translatesAutoresizingMaskIntoConstraints = false
-
-                  nextButton.setTitle("پرسیارا پاشتر", for: .normal)
-                  nextButton.backgroundColor = .systemGreen
-                  nextButton.setTitleColor(.white, for: .normal)
-                  nextButton.titleLabel?.font = .boldSystemFont(ofSize: 16)
-                  nextButton.layer.cornerRadius = 12
-                  nextButton.heightAnchor.constraint(equalToConstant: 46).isActive = true
-                  nextButton.translatesAutoresizingMaskIntoConstraints = false
-                  nextButton.addTarget(self, action: #selector(nextQuestion), for: .touchUpInside)
-
-                  view.addSubview(topBar)
-                  view.addSubview(scoreLabel)
-                  view.addSubview(questionLabel)
-                  view.addSubview(optionsStack)
-                  view.addSubview(feedbackLabel)
-                  view.addSubview(actionsStack)
-                  view.addSubview(nextButton)
-
-                  NSLayoutConstraint.activate([
-                      topBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 14),
-                      topBar.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 18),
-                      topBar.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18),
-
-                      scoreLabel.topAnchor.constraint(equalTo: topBar.bottomAnchor, constant: 8),
-                      scoreLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-
-                      questionLabel.topAnchor.constraint(equalTo: scoreLabel.bottomAnchor, constant: 20),
-                      questionLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-                      questionLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-
-                      optionsStack.topAnchor.constraint(equalTo: questionLabel.bottomAnchor, constant: 20),
-                      optionsStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-                      optionsStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-
-                      feedbackLabel.topAnchor.constraint(equalTo: optionsStack.bottomAnchor, constant: 14),
-                      feedbackLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-                      feedbackLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-
-                      actionsStack.topAnchor.constraint(equalTo: feedbackLabel.bottomAnchor, constant: 14),
-                      actionsStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-                      actionsStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20),
-
-                      nextButton.topAnchor.constraint(equalTo: actionsStack.bottomAnchor, constant: 12),
-                      nextButton.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
-                      nextButton.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -20)
-                  ])
-              }
-
-              private func renderQuestion() {
-                  guard !questions.isEmpty else { return }
-                  let q = questions[currentIndex]
-                  scoreLabel.text = "نۆرە: Player \(activePlayer)  |  P1: \(p1Score)  -  P2: \(p2Score)"
-                  questionLabel.text = "(\(currentIndex + 1)/\(questions.count)) \(q.question)"
-                  feedbackLabel.text = ""
-
-                  for (i, btn) in optionButtons.enumerated() {
-                      btn.isEnabled = true
-                      btn.backgroundColor = UIColor(white: 0.16, alpha: 1.0)
-                      btn.setTitle(q.options[safe: i] ?? "-", for: .normal)
-                  }
-              }
-
-              @objc private func answerTapped(_ sender: UIButton) {
-                  let q = questions[currentIndex]
-                  for btn in optionButtons { btn.isEnabled = false }
-
-                  if sender.tag == q.correctIndex {
-                      sender.backgroundColor = .systemGreen
-                      if activePlayer == 1 { p1Score += 10 } else { p2Score += 10 }
-                      feedbackLabel.text = "دروستە! (+10 بۆ Player \(activePlayer))"
-                      playTone(1025)
-                  } else {
-                      sender.backgroundColor = .systemRed
-                      optionButtons[q.correctIndex].backgroundColor = .systemGreen
-                      feedbackLabel.text = "خەلەت بوو! بەرسڤا دروست دیار بوو."
-                      playTone(1053)
-                  }
-                  scoreLabel.text = "نۆرە: Player \(activePlayer)  |  P1: \(p1Score)  -  P2: \(p2Score)"
-              }
-
-              @objc private func nextQuestion() {
-                  playTone(1104)
-                  activePlayer = (activePlayer == 1) ? 2 : 1
-                  currentIndex = (currentIndex + 1) % max(1, questions.count)
-                  renderQuestion()
-              }
-
-              @objc private func inviteFriend() {
-                  playTone(1104)
-                  let text = "وەرە یارییا ZarkovQuiz! کۆدێ ژوورێ: \(roomCode) — ئەنجامێ من: \(p1Score) خاڵ."
-                  let vc = UIActivityViewController(activityItems: [text], applicationActivities: nil)
-                  present(vc, animated: true)
-              }
-
-              @objc private func openAddQuestion() {
-                  playTone(1104)
-                  let alert = UIAlertController(
-                      title: "دانانا پرسیارا نوو (ئۆفلاین)",
-                      message: "پرسیار، ٤ هەلبژاردە، و ژمارەیا بەرسڤا ڕاست (0، 1، 2، 3) بنڤیسە",
-                      preferredStyle: .alert
-                  )
-                  alert.addTextField { $0.placeholder = "دەقێ پرسیارێ" }
-                  alert.addTextField { $0.placeholder = "هەلبژاردە 0" }
-                  alert.addTextField { $0.placeholder = "هەلبژاردە 1" }
-                  alert.addTextField { $0.placeholder = "هەلبژاردە 2" }
-                  alert.addTextField { $0.placeholder = "هەلبژاردە 3" }
-                  alert.addTextField {
-                      $0.placeholder = "بەرسڤا ڕاست (0-3)"
-                      $0.keyboardType = .numberPad
-                  }
-
-                  alert.addAction(UIAlertAction(title: "پاشەکەفت", style: .default) { [weak self] _ in
-                      guard let self = self,
-                            let fields = alert.textFields,
-                            let qText = fields[0].text, !qText.isEmpty else { return }
-                      let opts = (1...4).map { idx in
-                          let t = fields[idx].text ?? ""
-                          return t.isEmpty ? "هەلبژاردە \(idx)" : t
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("سێرڤەر") {
+                              TextField("https://xxx.up.railway.app", text: $server)
+                                  .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                              SecureField("API Key", text: $key)
+                          }
+                          Section("سێرتیفیکەت") {
+                              pick("prov", ".mobileprovision")
+                              pick("p12", ".p12")
+                              SecureField("پاسۆردێ .p12", text: $password)
+                          }
+                          Section("ئەپ") {
+                              pick("ipa", ".ipa")
+                              Button("✍️ ئیمزا بکە") { Task { await sign() } }
+                                  .disabled(busy || server.isEmpty || !["prov", "p12", "ipa"].allSatisfy(exists))
+                              if busy { ProgressView("چاڤەرێبە، ئەپێ نەگرە…") }
+                              if !status.isEmpty { Text(status) }
+                              if let link { Link("📲 Install", destination: link).bold() }
+                          }
+                          if !history.isEmpty {
+                              Section("مێژوو") { Text(history) }
+                          }
                       }
-                      let correct = Int(fields[5].text ?? "0") ?? 0
-                      let clamped = min(max(correct, 0), 3)
-
-                      self.questions.append(QuizQuestion(question: qText, options: opts, correctIndex: clamped))
-                      self.saveQuestions()
-                      self.currentIndex = self.questions.count - 1
-                      self.renderQuestion()
-                      self.feedbackLabel.text = "پرسیار ب سەرکەفتی ل سەر ئامرازی هاتە هەلگرتن."
-                      self.playTone(1025)
-                  })
-                  alert.addAction(UIAlertAction(title: "پاشگەزبوون", style: .cancel))
-                  present(alert, animated: true)
+                      .navigationTitle("Zarkov Signer")
+                      .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data]) { result in
+                          guard let url = try? result.get() else { return }
+                          let ok = url.startAccessingSecurityScopedResource()
+                          defer { if ok { url.stopAccessingSecurityScopedResource() } }
+                          let ext = picking == "prov" ? "mobileprovision" : picking
+                          guard url.pathExtension.lowercased() == ext else {
+                              status = "❌ فایلێ .\(ext) هەلبژێرە"
+                              return
+                          }
+                          try? FileManager.default.removeItem(at: local(picking))
+                          do {
+                              try FileManager.default.copyItem(at: url, to: local(picking))
+                              status = ""
+                          } catch { status = "❌ \(error.localizedDescription)" }
+                          refresh += 1
+                      }
+                  }
               }
-          }
 
-          private extension Array {
-              subscript(safe index: Int) -> Element? {
-                  indices.contains(index) ? self[index] : nil
+              private func pick(_ k: String, _ label: String) -> some View {
+                  Button {
+                      picking = k
+                      showPicker = true
+                  } label: {
+                      HStack {
+                          Text(label)
+                          Spacer()
+                          Image(systemName: exists(k) ? "checkmark.circle.fill" : "plus.circle")
+                      }
+                  }
+                  .id("\(k)\(refresh)")
+              }
+
+              @MainActor private func sign() async {
+                  var base = server.trimmingCharacters(in: .whitespaces)
+                  while base.hasSuffix("/") { base.removeLast() }
+                  guard base.hasPrefix("https://"), let url = URL(string: base + "/api/sign") else {
+                      status = "❌ لینک دڤێت ب https دەست پێ بکەت"
+                      return
+                  }
+                  Secret.save("key", key)
+                  Secret.save("pass", password)
+                  busy = true; link = nil; status = ""
+                  UIApplication.shared.isIdleTimerDisabled = true
+                  defer { busy = false; UIApplication.shared.isIdleTimerDisabled = false }
+                  do {
+                      let boundary = UUID().uuidString
+                      let body = try makeBody(boundary: boundary, password: password)
+                      defer { try? FileManager.default.removeItem(at: body) }
+                      var req = URLRequest(url: url, timeoutInterval: 1800)
+                      req.httpMethod = "POST"
+                      req.setValue(key, forHTTPHeaderField: "X-API-Key")
+                      req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+                      let (data, _) = try await URLSession.shared.upload(for: req, fromFile: body)
+                      let r = try JSONDecoder().decode(Reply.self, from: data)
+                      if let u = r.url, let page = URL(string: u) {
+                          link = page
+                          status = "✅ ئیمزا بوو"
+                          history = "• \(r.title ?? "") v\(r.version ?? "")\n" + history
+                      } else {
+                          status = "❌ " + (r.error ?? "هەڵە")
+                      }
+                  } catch {
+                      status = "❌ \(error.localizedDescription)"
+                  }
               }
           }
 
           @main
-          final class AppDelegate: UIResponder, UIApplicationDelegate {
-              var window: UIWindow?
-              func application(
-                  _ application: UIApplication,
-                  didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
-              ) -> Bool {
-                  let win = UIWindow(frame: UIScreen.main.bounds)
-                  win.rootViewController = QuizViewController()
-                  win.makeKeyAndVisible()
-                  window = win
-                  return true
+          struct SignerApp: App {
+              var body: some Scene {
+                  WindowGroup { ContentView() }
               }
           }
           EOF
-
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          swiftc -sdk "$SDK_PATH" -target arm64-apple-ios15.0 -parse-as-library build/main.swift -framework AudioToolbox -o build/Payload/${APP_NAME}.app/${APP_NAME}
-
-          (cd build && zip -qry "../${APP_NAME}.ipa" Payload)
-          ls -lh "${APP_NAME}.ipa"
+          swiftc -sdk "$SDK_PATH" -target arm64-apple-ios16.0 -swift-version 5 -parse-as-library build/App.swift -o $APP/ZarkovSigner
+          (cd build && zip -qry ../ZarkovSigner.ipa Payload)
     artifacts:
       - "*.ipa"
