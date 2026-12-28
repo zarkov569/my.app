@@ -19,24 +19,23 @@ workflows:
             <key>CFBundleIdentifier</key><string>com.zarkov.signer</string>
             <key>CFBundleName</key><string>ZarkovSigner</string>
             <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>1.0</string>
-            <key>CFBundleVersion</key><string>1</string>
+            <key>CFBundleShortVersionString</key><string>2.0</string>
+            <key>CFBundleVersion</key><string>2</string>
             <key>MinimumOSVersion</key><string>16.0</string>
             <key>LSRequiresIPhoneOS</key><true/>
             <key>UILaunchScreen</key><dict/>
+            <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
           </dict>
           </plist>
           EOF
           cat <<'EOF' > build/App.swift
           import SwiftUI
+          import WebKit
           import UniformTypeIdentifiers
 
-          struct Reply: Codable {
-              var url: String?
-              var title: String?
-              var version: String?
-              var error: String?
-          }
+          let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+          func local(_ n: String) -> URL { docs.appendingPathComponent(n) }
+          func exists(_ n: String) -> Bool { FileManager.default.fileExists(atPath: local(n).path) }
 
           enum Secret {
               static func query(_ k: String) -> [String: Any] {
@@ -57,138 +56,238 @@ workflows:
               }
           }
 
-          let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-          func local(_ k: String) -> URL { docs.appendingPathComponent(k) }
-          func exists(_ k: String) -> Bool { FileManager.default.fileExists(atPath: local(k).path) }
-
-          func makeBody(boundary: String, password: String) throws -> URL {
-              let body = FileManager.default.temporaryDirectory.appendingPathComponent("body")
-              _ = FileManager.default.createFile(atPath: body.path, contents: nil)
-              let out = try FileHandle(forWritingTo: body)
-              defer { try? out.close() }
-              func put(_ s: String) throws { try out.write(contentsOf: Data(s.utf8)) }
-              try put("--\(boundary)\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n\(password)\r\n")
-              for k in ["prov", "p12", "ipa"] {
-                  try put("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(k)\"; filename=\"\(k)\"\r\n\r\n")
-                  let input = try FileHandle(forReadingFrom: local(k))
-                  defer { try? input.close() }
-                  while let d = try input.read(upToCount: 1 << 20), !d.isEmpty { try out.write(contentsOf: d) }
-                  try put("\r\n")
+          final class Library: ObservableObject {
+              @Published var apps: [String] = []
+              @Published var note = ""
+              init() { reload() }
+              func reload() {
+                  let all = (try? FileManager.default.contentsOfDirectory(atPath: docs.path)) ?? []
+                  apps = all.filter { $0.lowercased().hasSuffix(".ipa") }.sorted()
               }
-              try put("--\(boundary)--\r\n")
-              return body
+              func add(_ url: URL, as name: String) {
+                  try? FileManager.default.removeItem(at: local(name))
+                  do {
+                      try FileManager.default.moveItem(at: url, to: local(name))
+                      note = "✅ \(name) هاتە زێدەکرن"
+                  } catch { note = "❌ \(error.localizedDescription)" }
+                  reload()
+              }
+              func take(_ url: URL, want: String) {
+                  let ext = url.pathExtension.lowercased()
+                  guard ext == want else { note = "❌ فایلێ .\(want) هەلبژێرە"; return }
+                  let name = ext == "ipa" ? url.lastPathComponent : "cert.\(ext)"
+                  add(url, as: name)
+              }
           }
 
-          struct ContentView: View {
+          struct Picker: UIViewControllerRepresentable {
+              let done: (URL) -> Void
+              func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+                  let p = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+                  p.delegate = context.coordinator
+                  return p
+              }
+              func updateUIViewController(_ c: UIDocumentPickerViewController, context: Context) {}
+              func makeCoordinator() -> Coordinator { Coordinator(done: done) }
+              final class Coordinator: NSObject, UIDocumentPickerDelegate {
+                  let done: (URL) -> Void
+                  init(done: @escaping (URL) -> Void) { self.done = done }
+                  func documentPicker(_ c: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+                      if let u = urls.first { done(u) }
+                  }
+              }
+          }
+
+          struct Store: UIViewRepresentable {
+              let library: Library
+              func makeUIView(context: Context) -> WKWebView {
+                  let w = WKWebView()
+                  w.navigationDelegate = context.coordinator
+                  w.uiDelegate = context.coordinator
+                  w.load(URLRequest(url: URL(string: "https://zarkov569.github.io")!))
+                  return w
+              }
+              func updateUIView(_ w: WKWebView, context: Context) {}
+              func makeCoordinator() -> Coordinator { Coordinator(library: library) }
+              final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+                  let library: Library
+                  init(library: Library) { self.library = library }
+
+                  @MainActor
+                  func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+                      guard let url = action.request.url else { return .allow }
+                      if url.scheme == "itms-services" || url.scheme == "tg" {
+                          _ = await UIApplication.shared.open(url)
+                          return .cancel
+                      }
+                      guard url.pathExtension.lowercased() == "ipa" else { return .allow }
+                      library.note = "⬇️ دادگریت…"
+                      Task { @MainActor in
+                          do {
+                              let (file, _) = try await URLSession.shared.download(from: url)
+                              library.add(file, as: url.lastPathComponent)
+                          } catch { library.note = "❌ \(error.localizedDescription)" }
+                      }
+                      return .cancel
+                  }
+
+                  func webView(_ w: WKWebView, createWebViewWith c: WKWebViewConfiguration,
+                               for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+                      w.load(action.request)
+                      return nil
+                  }
+              }
+          }
+
+          struct SignTab: View {
+              @ObservedObject var library: Library
               @AppStorage("server") private var server = ""
-              @AppStorage("history") private var history = ""
-              @State private var key = Secret.load("key")
-              @State private var password = Secret.load("pass")
-              @State private var picking = ""
-              @State private var showPicker = false
+              @State private var picking = false
               @State private var busy = false
-              @State private var status = ""
               @State private var link: URL?
-              @State private var refresh = 0
 
               var body: some View {
                   NavigationStack {
-                      Form {
-                          Section("سێرڤەر") {
-                              TextField("https://xxx.up.railway.app", text: $server)
-                                  .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                              SecureField("API Key", text: $key)
-                          }
-                          Section("سێرتیفیکەت") {
-                              pick("prov", ".mobileprovision")
-                              pick("p12", ".p12")
-                              SecureField("پاسۆردێ .p12", text: $password)
-                          }
-                          Section("ئەپ") {
-                              pick("ipa", ".ipa")
-                              Button("✍️ ئیمزا بکە") { Task { await sign() } }
-                                  .disabled(busy || server.isEmpty || !["prov", "p12", "ipa"].allSatisfy(exists))
-                              if busy { ProgressView("چاڤەرێبە، ئەپێ نەگرە…") }
-                              if !status.isEmpty { Text(status) }
-                              if let link { Link("📲 Install", destination: link).bold() }
-                          }
-                          if !history.isEmpty {
-                              Section("مێژوو") { Text(history) }
+                      List {
+                          if !library.note.isEmpty { Text(library.note) }
+                          if busy { ProgressView("ئیمزاکرن… ئەپێ نەگرە") }
+                          if let link { Link("📲 Install", destination: link).font(.title2.bold()) }
+                          Section("ئەپێن من (دەستێ خۆ لێ بدە دا ئیمزا بکەی)") {
+                              ForEach(library.apps, id: \.self) { name in
+                                  Button { Task { await sign(name) } } label: {
+                                      Label(name, systemImage: "app.badge")
+                                  }
+                                  .disabled(busy)
+                              }
+                              .onDelete { set in
+                                  for i in set { try? FileManager.default.removeItem(at: local(library.apps[i])) }
+                                  library.reload()
+                              }
                           }
                       }
-                      .navigationTitle("Zarkov Signer")
-                      .fileImporter(isPresented: $showPicker, allowedContentTypes: [.data]) { result in
-                          guard let url = try? result.get() else { return }
-                          let ok = url.startAccessingSecurityScopedResource()
-                          defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                          let ext = picking == "prov" ? "mobileprovision" : picking
-                          guard url.pathExtension.lowercased() == ext else {
-                              status = "❌ فایلێ .\(ext) هەلبژێرە"
-                              return
-                          }
-                          try? FileManager.default.removeItem(at: local(picking))
-                          do {
-                              try FileManager.default.copyItem(at: url, to: local(picking))
-                              status = ""
-                          } catch { status = "❌ \(error.localizedDescription)" }
-                          refresh += 1
+                      .navigationTitle("ئیمزاکرن")
+                      .toolbar { Button { picking = true } label: { Image(systemName: "plus") } }
+                      .sheet(isPresented: $picking) {
+                          Picker { library.take($0, want: "ipa") }
                       }
                   }
               }
 
-              private func pick(_ k: String, _ label: String) -> some View {
-                  Button {
-                      picking = k
-                      showPicker = true
-                  } label: {
-                      HStack {
-                          Text(label)
-                          Spacer()
-                          Image(systemName: exists(k) ? "checkmark.circle.fill" : "plus.circle")
-                      }
-                  }
-                  .id("\(k)\(refresh)")
-              }
-
-              @MainActor private func sign() async {
-                  var base = server.trimmingCharacters(in: .whitespaces)
+              @MainActor private func sign(_ name: String) async {
+                  var base = server.trimmingCharacters(in: .whitespacesAndNewlines)
                   while base.hasSuffix("/") { base.removeLast() }
-                  guard base.hasPrefix("https://"), let url = URL(string: base + "/api/sign") else {
-                      status = "❌ لینک دڤێت ب https دەست پێ بکەت"
-                      return
+                  if !base.isEmpty && !base.contains("://") { base = "https://" + base }
+                  guard !base.isEmpty, let url = URL(string: base + "/api/sign") else {
+                      library.note = "❌ ل ڕێکخستنێ لینکێ سێرڤەری بنڤیسە"; return
                   }
-                  Secret.save("key", key)
-                  Secret.save("pass", password)
-                  busy = true; link = nil; status = ""
+                  guard exists("cert.p12"), exists("cert.mobileprovision") else {
+                      library.note = "❌ ئێکەمجار سێرتیفیکەتێ دانە"; return
+                  }
+                  busy = true; link = nil; library.note = ""
                   UIApplication.shared.isIdleTimerDisabled = true
                   defer { busy = false; UIApplication.shared.isIdleTimerDisabled = false }
                   do {
                       let boundary = UUID().uuidString
-                      let body = try makeBody(boundary: boundary, password: password)
+                      let body = FileManager.default.temporaryDirectory.appendingPathComponent("body")
+                      _ = FileManager.default.createFile(atPath: body.path, contents: nil)
                       defer { try? FileManager.default.removeItem(at: body) }
+                      let out = try FileHandle(forWritingTo: body)
+                      func put(_ s: String) throws { try out.write(contentsOf: Data(s.utf8)) }
+                      try put("--\(boundary)\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n\(Secret.load("pass"))\r\n")
+                      for (field, file) in [("prov", "cert.mobileprovision"), ("p12", "cert.p12"), ("ipa", name)] {
+                          try put("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(field)\"; filename=\"\(field)\"\r\n\r\n")
+                          let input = try FileHandle(forReadingFrom: local(file))
+                          while let d = try input.read(upToCount: 1 << 20), !d.isEmpty { try out.write(contentsOf: d) }
+                          try input.close()
+                          try put("\r\n")
+                      }
+                      try put("--\(boundary)--\r\n")
+                      try out.close()
                       var req = URLRequest(url: url, timeoutInterval: 1800)
                       req.httpMethod = "POST"
-                      req.setValue(key, forHTTPHeaderField: "X-API-Key")
+                      req.setValue(Secret.load("key"), forHTTPHeaderField: "X-API-Key")
                       req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-                      let (data, _) = try await URLSession.shared.upload(for: req, fromFile: body)
-                      let r = try JSONDecoder().decode(Reply.self, from: data)
-                      if let u = r.url, let page = URL(string: u) {
+                      let (data, response) = try await URLSession.shared.upload(for: req, fromFile: body)
+                      let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                      if let s = json?["url"] as? String, let page = URL(string: s) {
                           link = page
-                          status = "✅ ئیمزا بوو"
-                          history = "• \(r.title ?? "") v\(r.version ?? "")\n" + history
+                          library.note = "✅ ئیمزا بوو"
+                      } else if code == 404 {
+                          library.note = "❌ 404: api.py ل سێرڤەری نەهاتیە زێدەکرن"
                       } else {
-                          status = "❌ " + (r.error ?? "هەڵە")
+                          library.note = "❌ \(code): \(json?["error"] as? String ?? "سێرڤەر بەرسڤ نادەت")"
                       }
-                  } catch {
-                      status = "❌ \(error.localizedDescription)"
+                  } catch { library.note = "❌ \(error.localizedDescription)" }
+              }
+          }
+
+          struct CertTab: View {
+              @ObservedObject var library: Library
+              @State private var want = "p12"
+              @State private var picking = false
+              @State private var password = Secret.load("pass")
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          row("p12", ".p12")
+                          row("mobileprovision", ".mobileprovision")
+                          SecureField("پاسۆردێ .p12", text: $password)
+                              .onChange(of: password) { Secret.save("pass", $0) }
+                          if !library.note.isEmpty { Text(library.note) }
+                      }
+                      .navigationTitle("سێرتیفیکەت")
+                      .sheet(isPresented: $picking) {
+                          Picker { library.take($0, want: want) }
+                      }
                   }
+              }
+
+              private func row(_ ext: String, _ title: String) -> some View {
+                  Button { want = ext; picking = true } label: {
+                      Label(title, systemImage: exists("cert.\(ext)") ? "checkmark.circle.fill" : "plus.circle")
+                  }
+              }
+          }
+
+          struct SettingsTab: View {
+              @AppStorage("server") private var server = ""
+              @State private var key = Secret.load("key")
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          TextField("xxx.up.railway.app", text: $server)
+                              .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                          SecureField("API Key", text: $key).onChange(of: key) { Secret.save("key", $0) }
+                          Link("📢 چەنالێ مە", destination: URL(string: "https://t.me/zarkov_exe3")!)
+                      }
+                      .navigationTitle("ڕێکخستن")
+                  }
+              }
+          }
+
+          struct RootView: View {
+              @StateObject private var library = Library()
+              var body: some View {
+                  TabView {
+                      VStack(spacing: 0) {
+                          if !library.note.isEmpty { Text(library.note).padding(6) }
+                          Store(library: library)
+                      }
+                      .tabItem { Label("کۆگا", systemImage: "bag") }
+                      SignTab(library: library).tabItem { Label("ئیمزاکرن", systemImage: "signature") }
+                      CertTab(library: library).tabItem { Label("سێرتیفیکەت", systemImage: "checkmark.seal") }
+                      SettingsTab().tabItem { Label("ڕێکخستن", systemImage: "gear") }
+                  }
+                  .tint(.purple)
               }
           }
 
           @main
           struct SignerApp: App {
               var body: some Scene {
-                  WindowGroup { ContentView() }
+                  WindowGroup { RootView().preferredColorScheme(.dark) }
               }
           }
           EOF
